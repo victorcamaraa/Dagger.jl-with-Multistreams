@@ -143,10 +143,6 @@ Dagger.allocate_array_func(::CuArrayDeviceProc, ::Dagger.AllocateUndef{S}) where
 # N.B. These methods assume that later operations will implicitly or
 # explicitly synchronize with their associated stream
 function Dagger.move!(to_space::Dagger.CPURAMMemorySpace, from_space::CUDAVRAMMemorySpace, to::AbstractArray{T,N}, from::AbstractArray{T,N}) where {T,N}
-    # if Dagger.root_worker_id(from_space) == myid()
-    #     sync_with_context(from_space)
-    #     with_context!(from_space)
-    # end
     copyto!(to, from)
     # N.B. DtoH will synchronize
     return
@@ -157,8 +153,6 @@ function Dagger.move!(to_space::CUDAVRAMMemorySpace, from_space::Dagger.CPURAMMe
     return
 end
 function Dagger.move!(to_space::CUDAVRAMMemorySpace, from_space::CUDAVRAMMemorySpace, to::AbstractArray{T,N}, from::AbstractArray{T,N}) where {T,N}
-    #sync_with_context(from_space)
-    #with_context!(to_space)
     copyto!(to, from)
     return
 end
@@ -220,8 +214,7 @@ end
 # Out-of-place DtoD
 function Dagger.move(from_proc::CuArrayDeviceProc, to_proc::CuArrayDeviceProc, x::Dagger.Chunk{T}) where T<:CuArray
     if from_proc == to_proc
-        # Same process and GPU, no change.
-        # Stream ordering guarantees safety; no sync needed.
+        # Same process and GPU, no change; stream ordering guarantees safety
         return unwrap(x)
         
     elseif Dagger.root_worker_id(from_proc) == Dagger.root_worker_id(to_proc)
@@ -311,10 +304,8 @@ function Dagger.move(from_proc::CuArrayDeviceProc, to_proc::CuArrayDeviceProc, x
     end
 end
 
-# Out-of-place move for LinearAlgebra wrappers (UpperTriangular, LowerTriangular, etc.)
-# Unwraps the parent CuArray, moves it to the target device, and rewraps.
-# This fixes "cannot take the GPU address of inaccessible device memory" when
-# norm/isapprox fetches a wrapper chunk that lives on a different GPU.
+# Out-of-place move for LinearAlgebra wrappers: unwrap the parent, move it, rewrap.
+# Otherwise fetching a wrapper chunk from another GPU hits inaccessible device memory.
 for W in (:UpperTriangular, :LowerTriangular, :UnitUpperTriangular, :UnitLowerTriangular)
     @eval function Dagger.move(from_proc::CuArrayDeviceProc, to_proc::CuArrayDeviceProc,
                                x::LinearAlgebra.$W{T,<:CuArray}) where T
@@ -361,21 +352,6 @@ const STREAM_QUEUES = Dict{Int, Vector{Threads.Atomic{Int}}}()
 const STREAM_STRATEGY = Ref{Symbol}(:roundrobin)
 
 # Device-side queue depth, for :sdq and :locality.
-#
-# The decrement cannot happen when `f` returns: a launch returns in tens of µs
-# while the kernel runs for milliseconds, so the counter read all-zeros and
-# `argmin` — which returns the *first* minimiser — handed every task to stream 1.
-# Measured on an H200: sdq and locality pinned at busy≈0.99 for every stream
-# count and every shape, i.e. single-stream, while roundrobin reached 6.55.
-#
-# So each worker records an event after its launch, and `reap!` credits back the
-# ones that have completed. A stream is in-order, so its events complete in order
-# and we stop at the first pending one. `isdone` costs ~0.36 µs, so sweeping 32
-# streams is ~12 µs against a ~200 µs task-arrival gap.
-#
-# The slot (the atomic the pick incremented) travels with the event, so a stream
-# pool rebuilt mid-run credits the old counters harmlessly rather than driving
-# the new ones negative.
 const StreamPending = Tuple{CuEvent,Threads.Atomic{Int}}
 const STREAM_PENDING = Dict{Tuple{Int,Int},Vector{StreamPending}}()
 const PENDING_LOCK = ReentrantLock()
@@ -396,9 +372,8 @@ function note_launch!(dev::Int, idx::Int, slot::Threads.Atomic{Int})
     lock(PENDING_LOCK) do
         q = get!(() -> StreamPending[], STREAM_PENDING, (dev, idx))
         push!(q, (ev, slot))
-        # Drain here too: `reap!` is only reached via `sdq_stream`, so under
-        # :roundrobin/:random nothing would ever pop the queue and it would grow
-        # one CuEvent per task forever.
+        # `reap!` is only reached via `sdq_stream`, so drain here too or under
+        # :roundrobin/:random the queue would grow one CuEvent per task forever.
         _drain!(q)
     end
 end
@@ -426,27 +401,6 @@ function stream_strategy!(s::Symbol)
     STREAM_STRATEGY[] = s
 end
 
-# Follow the producer's stream unless it is more than LOCALITY_SLACK *times*
-# deeper than the shallowest one.
-#
-# Relative, not absolute: the depth scale depends on how much work is in flight.
-# It was 0-1 while the counter was host-side, and is 5-30 now that it counts
-# device-side work, so the old absolute threshold of 2 silently turned into
-# "always bail", degrading :locality into :sdq.
-#
-# `max(dmin, 1)` keeps the rule meaningful when the shallowest stream is empty:
-# with a plain ratio, dmin = 0 would make any non-empty producer stream lose.
-#
-# Tuned on an RTX 5060 Ti (:spin, 8 ms tasks, 1/32 of the GPU each). Locality
-# wall at N=32, and its ratio to roundrobin:
-#   slack   chainlink (deep chain)   saturate (wide, independent)
-#    1.0        230 ms  (1.59x)            120 ms  (1.02x)
-#    2.0        278 ms  (1.97x)             85 ms  (0.72x)  <- best geomean
-#    4.0        383 ms  (2.66x)             87 ms  (0.73x)
-#    Inf        639 ms  (4.34x)             83 ms  (0.73x)
-# The shapes want opposite things: deep chains want spreading, wide independent
-# DAGs want co-location. 2.0 is the compromise, and the only setting where
-# locality beats roundrobin at all. It never wins on chainlink at any value.
 const LOCALITY_SLACK = Ref(2.0)
 
 follow_producer(dbest::Int, dmin::Int) = dbest <= max(dmin, 1) * LOCALITY_SLACK[]
@@ -461,8 +415,6 @@ end
 
 # Producer task uid for a syncdep, handling both the ThunkID-wrapped form
 # (`.id.id`) and the post-submission thunk-wrapped form (`.id === nothing`).
-# Matches the key written by `execute!` (`deps[task_id()]`), since `task_id()`
-# and `Thunk.id` are both the task uid.
 function producer_uid(s)
     s.id !== nothing && return s.id.id
     return Dagger.unwrap_weak(s).id
@@ -505,24 +457,6 @@ function pick_stream(dev::Int, local_sync=nothing, deps=nothing)
 end
 
 # One long-lived worker task per (device, stream); all work for a stream runs there.
-#
-# Why: CUDA.jl caches a cuBLAS handle per *Julia task* and re-binds it with
-# `cublasSetStream_v2` whenever that task's stream differs (CUBLAS.jl:78-110).
-# Dagger ran every GPU op in a fresh `Threads.@spawn`ed task, so with N streams
-# almost every op re-bound a recycled handle onto a different stream, and cuBLAS
-# reallocated its per-stream workspace each time. That cost is invisible at N=1
-# (the stream never changes) and grows with scattering, which is exactly why the
-# blind strategies collapsed as stream count rose while :locality — which
-# concentrates onto one stream — looked immune.
-#
-# Pinning a task per stream fixes it with public API only: the worker's handle is
-# bound once and, because a stream's ops are in-order anyway, serializing their
-# launches costs nothing. A shared handle without a dedicated task is NOT an
-# option — cuBLAS handles are not thread-safe and segfault under concurrent use.
-#
-# ponytail: a worker lives until the process exits; fine for a fixed stream pool.
-# Deadlocks if `f` itself submits GPU work to its own stream and waits — datadeps
-# leaf kernels never do.
 const STREAM_WORKERS = Dict{Tuple{Int,Int},Channel{Any}}()
 const STREAM_WORKERS_LOCK = ReentrantLock()
 
@@ -556,14 +490,12 @@ function Dagger.execute!(proc::CuArrayDeviceProc, f, args...; kwargs...)
     tls = Dagger.get_tls()
     mydev = proc.device
     mytid = Dagger.task_id()
-    # N.B. `Dagger.get_options()` only carries the *propagated* options (those
-    # named in `options.propagates`, empty by default), so it never holds
-    # :syncdeps — the real set lives on the TLS task spec.
+    # N.B. `Dagger.get_options()` only carries propagated options, so it never
+    # holds :syncdeps — the real set lives on the TLS task spec.
     local_sync = tls.task_spec.options.syncdeps
-    # Pick this task's stream while holding the SYNCDEPS lock: the :locality
-    # strategy reads the producer→stream map (`deps`) to co-locate with inputs.
-    # Publishing our entry here (rather than after `f`) keeps it visible to a
-    # consumer as soon as we return, exactly as before.
+    # Pick the stream while holding the SYNCDEPS lock: :locality reads the
+    # producer→stream map (`deps`), and publishing our entry here keeps it
+    # visible to a consumer as soon as we return.
     cr_str, slot = lock(SYNCDEPS) do deps
         s = pick_stream(mydev, local_sync, deps)
         # Capture the very atomic we increment: `reap!` credits this same object
@@ -591,8 +523,7 @@ function Dagger.execute!(proc::CuArrayDeviceProc, f, args...; kwargs...)
 
     out = Channel{Any}(1)
     put!(worker_for(mydev, cr_str), (out, tls, f, args, kwargs, slot))
-    # N.B. no decrement here — the slot is credited by `reap!` once the device
-    # signals completion, which is the whole point of the counter.
+    # N.B. no decrement here — `reap!` credits the slot on device completion.
     result = take!(out)
     # N.B. Synchronization must be done when accessing result or args
     result isa CapturedException && throw(result)

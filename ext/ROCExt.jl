@@ -85,9 +85,8 @@ function with_context(f, x, stream_idx = 1)
     old_ctx = context()
     old_device = AMDGPU.device()
     # N.B. Never call `AMDGPU.stream()` here: it lazily creates a task-local HIPStream
-    # (~8 MiB of host RAM, freed only when the task is GC'd) for any task that doesn't
-    # already have one. Dagger runs one Julia task per Dagger task, so that is one fresh
-    # stream per task and tens of GB of host RAM for a large datadeps DAG.
+    # (~8 MiB of host RAM, freed only when the task is GC'd) for any task lacking one.
+    # Dagger runs one Julia task per Dagger task, so that is tens of GB for a large DAG.
     old_stream = AMDGPU.task_local_state().streams[old_device.device_id]
 
     with_context!(x, stream_idx)
@@ -214,13 +213,12 @@ end
 # Out-of-place DtoD
 function Dagger.move(from_proc::ROCArrayDeviceProc, to_proc::ROCArrayDeviceProc, x::Dagger.Chunk{T}) where T<:ROCArray
     if from_proc == to_proc
-        # Same process and GPU, no change.
-        # Stream ordering (via syncdeps in execute!) guarantees safety; no sync needed.
+        # Same process and GPU, no change; stream ordering (via syncdeps in
+        # execute!) guarantees safety
         return unwrap(x)
     elseif Dagger.root_worker_id(from_proc) == Dagger.root_worker_id(to_proc)
-        # Same process but different GPUs, use DtoD copy.
-        # Chain the copy behind the producer stream via a cross-stream event
-        # instead of host-blocking, so other streams keep running.
+        # Same process but different GPUs, use DtoD copy. Chain it behind the
+        # producer stream with an event instead of host-blocking.
         from_arr = unwrap(x)
         ev = with_context(from_proc) do
             record_event(stream())
@@ -275,9 +273,8 @@ Dagger.move(from_proc::CPUProc, to_proc::ROCArrayDeviceProc, x::Function) = x
 Dagger.move(from_proc::CPUProc, to_proc::ROCArrayDeviceProc, x::Chunk{T}) where {T<:Function} =
     Dagger.move(from_proc, to_proc, fetch(x))
 
-# Cross-stream synchronization helpers (device-side, non host-blocking).
-# `record_event` marks the given stream; `stream_wait_event` makes `waiting`
-# defer until that mark completes. HIP equivalents of CUDA.record / CUDA.wait.
+# Cross-stream synchronization helpers (device-side, non host-blocking):
+# the HIP equivalents of CUDA.record / CUDA.wait.
 record_event(s::HIPStream) = AMDGPU.HIP.HIPEvent(s)  # constructor records on `s`
 function stream_wait_event(waiting::HIPStream, ev)
     AMDGPU.HIP.hipStreamWaitEvent(waiting, ev, 0)
@@ -290,14 +287,6 @@ const STREAM_QUEUES = Dict{Int, Vector{Threads.Atomic{Int}}}()
 const STREAM_STRATEGY = Ref{Symbol}(:roundrobin)
 
 # Device-side queue depth, for :sdq and :locality. Mirror of the CUDAExt version.
-#
-# The decrement cannot happen when `f` returns: a launch returns in tens of µs
-# while the kernel runs for milliseconds, so the counter read all-zeros and
-# `argmin` — which returns the *first* minimiser — handed every task to stream 1.
-# Each worker instead records an event after its launch, and `reap!` credits back
-# the ones that have completed; a stream is in-order, so we stop at the first
-# pending event. The slot travels with the event so a rebuilt stream pool credits
-# the old counters rather than driving the new ones negative.
 const StreamPending = Tuple{AMDGPU.HIP.HIPEvent,Threads.Atomic{Int}}
 const STREAM_PENDING = Dict{Tuple{Int,Int},Vector{StreamPending}}()
 const PENDING_LOCK = ReentrantLock()
@@ -317,9 +306,8 @@ function note_launch!(dev::Int, idx::Int, slot::Threads.Atomic{Int})
     lock(PENDING_LOCK) do
         q = get!(() -> StreamPending[], STREAM_PENDING, (dev, idx))
         push!(q, (ev, slot))
-        # Drain here too: `reap!` is only reached via `sdq_stream`, so under
-        # :roundrobin/:random nothing would ever pop the queue and it would grow
-        # one HIPEvent per task forever.
+        # `reap!` is only reached via `sdq_stream`, so drain here too or under
+        # :roundrobin/:random the queue would grow one HIPEvent per task forever.
         _drain!(q)
     end
 end
@@ -347,23 +335,6 @@ function stream_strategy!(s::Symbol)
     STREAM_STRATEGY[] = s
 end
 
-# Follow the producer's stream unless it is more than LOCALITY_SLACK *times*
-# deeper than the shallowest one. Relative, not absolute: the depth scale depends
-# on how much work is in flight (0-1 when the counter was host-side, 5-30 now
-# that it counts device-side work), so an absolute threshold silently turned into
-# "always bail". `max(dmin, 1)` keeps the rule meaningful when the shallowest
-# stream is empty.
-#
-# Tuned on an RTX 5060 Ti (:spin, 8 ms tasks, 1/32 of the GPU each). Locality
-# wall at N=32, and its ratio to roundrobin:
-#   slack   chainlink (deep chain)   saturate (wide, independent)
-#    1.0        230 ms  (1.59x)            120 ms  (1.02x)
-#    2.0        278 ms  (1.97x)             85 ms  (0.72x)  <- best geomean
-#    4.0        383 ms  (2.66x)             87 ms  (0.73x)
-#    Inf        639 ms  (4.34x)             83 ms  (0.73x)
-# The shapes want opposite things: deep chains want spreading, wide independent
-# DAGs want co-location. 2.0 is the compromise, and the only setting where
-# locality beats roundrobin at all. It never wins on chainlink at any value.
 const LOCALITY_SLACK = Ref(2.0)
 
 follow_producer(dbest::Int, dmin::Int) = dbest <= max(dmin, 1) * LOCALITY_SLACK[]
@@ -378,8 +349,6 @@ end
 
 # Producer task uid for a syncdep, handling both the ThunkID-wrapped form
 # (`.id.id`) and the post-submission thunk-wrapped form (`.id === nothing`).
-# Matches the key written by `execute!` (`deps[task_id()]`), since `task_id()`
-# and `Thunk.id` are both the task uid.
 function producer_uid(s)
     s.id !== nothing && return s.id.id
     return Dagger.unwrap_weak(s).id
@@ -422,22 +391,6 @@ function pick_stream(dev::Int, local_sync=nothing, deps=nothing)
 end
 
 # One long-lived worker task per (device, stream); all work for a stream runs there.
-#
-# Mirror of the CUDAExt fix. AMDGPU caches a rocBLAS handle per *Julia task* and
-# re-binds it with `rocblas_set_stream` whenever that task's stream differs
-# (AMDGPU `src/cache.jl:102-132`, the structural twin of CUDA.jl's
-# `CUBLAS.handle()`). Running every GPU op in a fresh `Threads.@spawn`ed task
-# meant almost every op re-bound a recycled handle onto a different stream.
-# Pinning a task per stream binds each handle once; a stream's ops are in-order
-# anyway, so serializing their launches costs nothing.
-#
-# This also subsumes the old `finalize(task)` workaround below: there is no
-# longer a per-op task whose finalizer has to recycle a handle — each worker
-# holds exactly one handle for the life of the process.
-#
-# ponytail: a worker lives until the process exits; fine for a fixed stream pool.
-# Deadlocks if `f` itself submits GPU work to its own stream and waits — datadeps
-# leaf kernels never do.
 const STREAM_WORKERS = Dict{Tuple{Int,Int},Channel{Any}}()
 const STREAM_WORKERS_LOCK = ReentrantLock()
 
@@ -471,15 +424,12 @@ function Dagger.execute!(proc::ROCArrayDeviceProc, f, args...; kwargs...)
     tls = Dagger.get_tls()
     mydev = proc.device_id
     mytid = Dagger.task_id()
-    # N.B. `Dagger.get_options()` only carries the *propagated* options (those
-    # named in `options.propagates`, empty by default), so it never holds
-    # :syncdeps — reading it there silently disabled all cross-stream sync. The
-    # real set lives on the TLS task spec.
+    # N.B. `Dagger.get_options()` only carries propagated options, so it never
+    # holds :syncdeps — the real set lives on the TLS task spec.
     local_sync = tls.task_spec.options.syncdeps
-    # Pick this task's stream while holding the SYNCDEPS lock: the :locality
-    # strategy reads the producer→stream map (`deps`) to co-locate with inputs.
-    # Publishing our entry here (rather than after `f`) keeps it visible to a
-    # consumer as soon as we return, exactly as before.
+    # Pick the stream while holding the SYNCDEPS lock: :locality reads the
+    # producer→stream map (`deps`), and publishing our entry here keeps it
+    # visible to a consumer as soon as we return.
     cr_str, slot = lock(SYNCDEPS) do deps
         s = pick_stream(mydev, local_sync, deps)
         # Capture the very atomic we increment: `reap!` credits this same object
@@ -506,8 +456,7 @@ function Dagger.execute!(proc::ROCArrayDeviceProc, f, args...; kwargs...)
 
     out = Channel{Any}(1)
     put!(worker_for(mydev, cr_str), (out, tls, f, args, kwargs, slot))
-    # N.B. no decrement here — the slot is credited by `reap!` once the device
-    # signals completion, which is the whole point of the counter.
+    # N.B. no decrement here — `reap!` credits the slot on device completion.
     result = take!(out)
     # N.B. Synchronization must be done when accessing result or args
     result isa CapturedException && throw(result)
